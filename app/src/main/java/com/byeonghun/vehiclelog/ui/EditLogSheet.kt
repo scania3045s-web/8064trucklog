@@ -16,7 +16,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -26,37 +29,53 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.byeonghun.vehiclelog.data.GpsPoint
 import com.byeonghun.vehiclelog.data.VehicleLog
+import com.byeonghun.vehiclelog.gps.GpsState
+import com.byeonghun.vehiclelog.gps.GpsTrip
 import com.byeonghun.vehiclelog.util.Formats
 import java.time.LocalDate
 
 /**
  * 기록 추가/수정 바텀시트.
  * [initialLog]가 null이면 새 기록, 아니면 기존 기록 수정입니다.
+ *
+ * v1.1: [gpsTrip]이 있으면 GPS 측정값(주행거리·날짜·메모)을 자동으로 채웁니다.
+ * 시트 안에서도 주행 시작/종료가 가능하며, 종료된 측정값은 [onSave]의 두 번째 인자로 넘겨
+ * gps_points 테이블에 함께 저장됩니다. (GPS 측정이 없으면 null → 기존 포인트 유지)
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditLogSheet(
     initialLog: VehicleLog?,
     defaultVehicleNo: String,
+    gpsTrip: GpsTrip? = null,
+    gpsState: GpsState = GpsState(),
+    onStartTracking: () -> Unit = {},
+    onStopTracking: () -> Unit = {},
+    onCancelTracking: () -> Unit = {},
     onDismiss: () -> Unit,
-    onSave: (VehicleLog) -> Unit,
+    onSave: (VehicleLog, List<GpsPoint>?) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -67,6 +86,11 @@ fun EditLogSheet(
         EditLogForm(
             initialLog = initialLog,
             defaultVehicleNo = defaultVehicleNo,
+            gpsTrip = gpsTrip,
+            gpsState = gpsState,
+            onStartTracking = onStartTracking,
+            onStopTracking = onStopTracking,
+            onCancelTracking = onCancelTracking,
             onCancel = onDismiss,
             onSave = onSave,
         )
@@ -78,15 +102,30 @@ fun EditLogSheet(
 private fun EditLogForm(
     initialLog: VehicleLog?,
     defaultVehicleNo: String,
+    gpsTrip: GpsTrip?,
+    gpsState: GpsState,
+    onStartTracking: () -> Unit,
+    onStopTracking: () -> Unit,
+    onCancelTracking: () -> Unit,
     onCancel: () -> Unit,
-    onSave: (VehicleLog) -> Unit,
+    onSave: (VehicleLog, List<GpsPoint>?) -> Unit,
 ) {
     val isEditing = initialLog != null
     val logKey = initialLog?.id ?: 0L
     val todayIso = remember { LocalDate.now().toString() }
     val yesterdayIso = remember { LocalDate.now().minusDays(1).toString() }
 
-    var date by rememberSaveable(logKey) { mutableStateOf(initialLog?.date ?: todayIso) }
+    val gpsTripKey = gpsTrip?.let { "${it.startTimeMillis}-${it.endTimeMillis}-${it.points.size}" } ?: ""
+    val gpsRoundedKmText = gpsTrip?.let { Math.round(it.distanceMeters / 1000.0).toString() }
+    val gpsMemoInitial = gpsTrip?.let { buildGpsMemo(it) }
+
+    var date by rememberSaveable(logKey) {
+        mutableStateOf(
+            initialLog?.date
+                ?: gpsTrip?.let { Formats.isoDateFromMillis(it.endTimeMillis) }
+                ?: todayIso
+        )
+    }
     var vehicleNo by rememberSaveable(logKey) {
         mutableStateOf(initialLog?.vehicleNo?.takeIf { it.isNotBlank() } ?: defaultVehicleNo)
     }
@@ -98,7 +137,11 @@ private fun EditLogForm(
         mutableStateOf(initialLog?.endKm?.takeIf { it > 0L }?.toString() ?: "")
     }
     var distanceText by rememberSaveable(logKey) {
-        mutableStateOf(initialLog?.distanceKm?.takeIf { it > 0L }?.toString() ?: "")
+        mutableStateOf(
+            initialLog?.distanceKm?.takeIf { it > 0L }?.toString()
+                ?: gpsRoundedKmText
+                ?: ""
+        )
     }
     var fuelDigits by rememberSaveable(logKey) {
         mutableStateOf(initialLog?.fuelCost?.takeIf { it > 0L }?.toString() ?: "")
@@ -106,10 +149,36 @@ private fun EditLogForm(
     var otherDigits by rememberSaveable(logKey) {
         mutableStateOf(initialLog?.otherCost?.takeIf { it > 0L }?.toString() ?: "")
     }
-    var memo by rememberSaveable(logKey) { mutableStateOf(initialLog?.memo ?: "") }
+    var memo by rememberSaveable(logKey) {
+        mutableStateOf(
+            initialLog?.memo?.takeIf { it.isNotBlank() }
+                ?: gpsMemoInitial
+                ?: ""
+        )
+    }
     var autoCalculated by rememberSaveable(logKey) { mutableStateOf(false) }
+    var gpsAppliedKey by rememberSaveable(logKey) {
+        mutableStateOf(if (gpsTrip != null) gpsTripKey else "")
+    }
     var showDatePicker by rememberSaveable { mutableStateOf(false) }
     var triedSave by rememberSaveable { mutableStateOf(false) }
+
+    // 시트가 열린 뒤(또는 열린 상태에서) GPS 주행이 끝나면 측정값을 입력칸에 자동으로 채웁니다.
+    LaunchedEffect(gpsTripKey) {
+        val trip = gpsTrip
+        if (trip != null && gpsTripKey != gpsAppliedKey) {
+            gpsAppliedKey = gpsTripKey
+            date = Formats.isoDateFromMillis(trip.endTimeMillis)
+            distanceText = Math.round(trip.distanceMeters / 1000.0).toString()
+            autoCalculated = false
+            val gpsMemo = buildGpsMemo(trip)
+            memo = when {
+                memo.isBlank() -> gpsMemo
+                memo.contains("GPS 자동측정") -> memo
+                else -> memo + "\n" + gpsMemo
+            }
+        }
+    }
 
     val startKmValue = startKmText.toLongOrNull()
     val endKmValue = endKmText.toLongOrNull()
@@ -135,6 +204,7 @@ private fun EditLogForm(
     val saveLog: () -> Unit = {
         triedSave = true
         if (!routeMissing && !kmRangeError) {
+            val attachedPoints: List<GpsPoint>? = gpsTrip?.points
             onSave(
                 VehicleLog(
                     id = initialLog?.id ?: 0L,
@@ -147,7 +217,13 @@ private fun EditLogForm(
                     fuelCost = fuelDigits.toLongOrNull() ?: 0L,
                     otherCost = otherDigits.toLongOrNull() ?: 0L,
                     memo = memo.trim(),
-                )
+                    gpsMeasured = gpsTrip != null || initialLog?.gpsMeasured == true,
+                    gpsStartAt = gpsTrip?.startTimeMillis ?: initialLog?.gpsStartAt ?: 0L,
+                    gpsEndAt = gpsTrip?.endTimeMillis ?: initialLog?.gpsEndAt ?: 0L,
+                    gpsPointCount = gpsTrip?.points?.size ?: initialLog?.gpsPointCount ?: 0,
+                    gpsDistanceM = gpsTrip?.distanceMeters ?: initialLog?.gpsDistanceM ?: 0.0,
+                ),
+                attachedPoints,
             )
         }
     }
@@ -196,6 +272,16 @@ private fun EditLogForm(
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // 시트 안에서도 주행 시작/종료 (또는 적용된 GPS 측정값 확인) 가능
+        SheetGpsSection(
+            gpsState = gpsState,
+            attachedTrip = gpsTrip,
+            onStartTracking = onStartTracking,
+            onStopTracking = onStopTracking,
+            onCancelTracking = onCancelTracking,
         )
         Spacer(modifier = Modifier.height(14.dp))
 
@@ -332,10 +418,12 @@ private fun EditLogForm(
             textStyle = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
             supportingText = {
                 Text(
-                    if (autoCalculated) {
-                        "시작·종료 km에서 자동 계산됨"
-                    } else {
-                        "직접 입력하거나 시작·종료 km를 넣으면 자동 계산"
+                    when {
+                        autoCalculated -> "시작·종료 km에서 자동 계산됨"
+                        gpsTrip != null && distanceText == gpsRoundedKmText ->
+                            "GPS 측정 ${Formats.gpsKm(gpsTrip.distanceMeters)}에서 반올림 (직접 수정 가능)"
+                        gpsTrip != null -> "GPS 측정값을 직접 수정함"
+                        else -> "직접 입력하거나 시작·종료 km를 넣으면 자동 계산"
                     }
                 )
             },
@@ -406,6 +494,135 @@ private fun EditLogForm(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                 )
+            }
+        }
+    }
+}
+
+/** 예: "GPS 자동측정 11:50~12:35 (포인트 128건)" */
+private fun buildGpsMemo(trip: GpsTrip): String {
+    return "GPS 자동측정 ${Formats.clockHm(trip.startTimeMillis)}~${Formats.clockHm(trip.endTimeMillis)} " +
+        "(포인트 ${trip.points.size}건)"
+}
+
+/**
+ * 바텀시트 상단의 GPS 영역.
+ * 주행 중이면 실시간 거리·경과 시간과 주행 종료/취소 버튼을, 대기 중이면 주행 시작 버튼을 보여 줍니다.
+ */
+@Composable
+private fun SheetGpsSection(
+    gpsState: GpsState,
+    attachedTrip: GpsTrip?,
+    onStartTracking: () -> Unit,
+    onStopTracking: () -> Unit,
+    onCancelTracking: () -> Unit,
+) {
+    val elapsedMillis = rememberGpsElapsedMillis(gpsState.tracking, gpsState.startTimeMillis)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            if (gpsState.tracking) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Filled.GpsFixed,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "GPS 기록 중",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = "${Formats.gpsKm(gpsState.distanceMeters)} · ${Formats.elapsedClock(elapsedMillis)} · ${gpsStatusText(gpsState)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = onCancelTracking) {
+                        Text(
+                            text = "취소",
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Button(
+                        onClick = onStopTracking,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                    ) {
+                        Text(text = "주행 종료", fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (attachedTrip != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "새 측정을 종료하면 아래 입력값이 새 측정값으로 바뀝니다.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Filled.GpsFixed,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (attachedTrip != null) "GPS 측정값 적용됨" else "GPS 자동 주행거리",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            text = if (attachedTrip != null) {
+                                "${Formats.gpsKm(attachedTrip.distanceMeters)} · 포인트 ${attachedTrip.points.size}건 · " +
+                                    "${Formats.clockHm(attachedTrip.startTimeMillis)}~${Formats.clockHm(attachedTrip.endTimeMillis)}"
+                            } else {
+                                "주행 시작을 누르면 GPS로 거리를 자동 기록해요"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onStartTracking,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text(
+                            text = if (attachedTrip != null) "다시 측정" else "주행 시작",
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
             }
         }
     }

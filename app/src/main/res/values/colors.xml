@@ -3,4 +3,9 @@
     <color name="window_background">#F4F7FB</color>
     <color name="brand_navy">#1B3A63</color>
     <color name="brand_amber">#F2A93B</color>
+
+    <!-- 홈 화면 위젯 색상 (위젯은 시스템 다크모드와 무관하게 밝은 카드로 표시) -->
+    <color name="widget_title">#1B3A63</color>
+    <color name="widget_status_idle">#4A5B6E</color>
+    <color name="widget_status_tracking">#1B3A63</color>
 </resources>

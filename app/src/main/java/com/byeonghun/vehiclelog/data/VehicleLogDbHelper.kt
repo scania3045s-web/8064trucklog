@@ -7,6 +7,11 @@ import android.database.sqlite.SQLiteOpenHelper
 /**
  * 차량일지 로컬 SQLite 데이터베이스.
  * Room/kapt 없이 표준 SQLiteOpenHelper만 사용해 빌드 충돌을 피합니다.
+ *
+ * 버전 이력
+ * - v1 (앱 1.0): vehicle_logs 테이블
+ * - v2 (앱 1.1): vehicle_logs 에 GPS 컬럼 추가 + gps_points 테이블 추가
+ *   → onUpgrade 에서는 기존 기록을 절대 지우지 않고 ALTER TABLE / CREATE TABLE IF NOT EXISTS 만 사용합니다.
  */
 class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -18,19 +23,52 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(CREATE_TABLE_LOGS)
         db.execSQL(CREATE_INDEX_DATE)
+        db.execSQL(CREATE_TABLE_GPS_POINTS)
+        db.execSQL(CREATE_INDEX_GPS_LOG)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // 버전 1이 최초 버전입니다. 이후 스키마 변경 시 여기에 마이그레이션을 추가합니다.
-        if (oldVersion < newVersion) {
-            db.execSQL("DROP TABLE IF EXISTS $TABLE_LOGS")
-            onCreate(db)
+        if (oldVersion < 2) {
+            migrateToV2(db)
+        }
+    }
+
+    /** v1.0 → v1.1: 기존 vehicle_logs 데이터는 그대로 두고 GPS 관련 컬럼·테이블만 추가합니다. */
+    private fun migrateToV2(db: SQLiteDatabase) {
+        addColumnIfMissing(db, TABLE_LOGS, COL_GPS_MEASURED, "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, TABLE_LOGS, COL_GPS_START_AT, "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, TABLE_LOGS, COL_GPS_END_AT, "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, TABLE_LOGS, COL_GPS_POINT_COUNT, "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, TABLE_LOGS, COL_GPS_DISTANCE_M, "REAL NOT NULL DEFAULT 0")
+        db.execSQL(CREATE_TABLE_GPS_POINTS)
+        db.execSQL(CREATE_INDEX_GPS_LOG)
+    }
+
+    /** 테이블에 해당 컬럼이 없을 때만 ALTER TABLE ADD COLUMN 을 실행합니다. (중복 실행 안전) */
+    private fun addColumnIfMissing(
+        db: SQLiteDatabase,
+        table: String,
+        column: String,
+        definition: String,
+    ) {
+        var exists = false
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIndex = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIndex >= 0 && cursor.getString(nameIndex) == column) {
+                    exists = true
+                    break
+                }
+            }
+        }
+        if (!exists) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
         }
     }
 
     companion object {
         const val DATABASE_NAME = "vehicle_log.db"
-        const val DATABASE_VERSION = 1
+        const val DATABASE_VERSION = 2
 
         const val TABLE_LOGS = "vehicle_logs"
 
@@ -47,6 +85,24 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
         const val COL_CREATED_AT = "created_at"
         const val COL_UPDATED_AT = "updated_at"
 
+        // v1.1(GPS) 추가 컬럼
+        const val COL_GPS_MEASURED = "gps_measured"
+        const val COL_GPS_START_AT = "gps_start_at"
+        const val COL_GPS_END_AT = "gps_end_at"
+        const val COL_GPS_POINT_COUNT = "gps_point_count"
+        const val COL_GPS_DISTANCE_M = "gps_distance_m"
+
+        // v1.1(GPS) 포인트 로그 테이블
+        const val TABLE_GPS_POINTS = "gps_points"
+        const val COL_GP_ID = "id"
+        const val COL_GP_LOG_ID = "log_id"
+        const val COL_GP_SEQ = "seq"
+        const val COL_GP_TIMESTAMP = "timestamp"
+        const val COL_GP_LAT = "lat"
+        const val COL_GP_LNG = "lng"
+        const val COL_GP_ACCURACY = "accuracy"
+        const val COL_GP_CUMULATIVE_M = "cumulative_m"
+
         private const val CREATE_TABLE_LOGS = """
             CREATE TABLE $TABLE_LOGS (
                 $COL_ID INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,11 +116,32 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
                 $COL_OTHER_COST INTEGER NOT NULL DEFAULT 0,
                 $COL_MEMO TEXT NOT NULL DEFAULT '',
                 $COL_CREATED_AT INTEGER NOT NULL DEFAULT 0,
-                $COL_UPDATED_AT INTEGER NOT NULL DEFAULT 0
+                $COL_UPDATED_AT INTEGER NOT NULL DEFAULT 0,
+                $COL_GPS_MEASURED INTEGER NOT NULL DEFAULT 0,
+                $COL_GPS_START_AT INTEGER NOT NULL DEFAULT 0,
+                $COL_GPS_END_AT INTEGER NOT NULL DEFAULT 0,
+                $COL_GPS_POINT_COUNT INTEGER NOT NULL DEFAULT 0,
+                $COL_GPS_DISTANCE_M REAL NOT NULL DEFAULT 0
             )
         """
 
         private const val CREATE_INDEX_DATE =
             "CREATE INDEX idx_vehicle_logs_date ON $TABLE_LOGS ($COL_DATE)"
+
+        private const val CREATE_TABLE_GPS_POINTS = """
+            CREATE TABLE IF NOT EXISTS $TABLE_GPS_POINTS (
+                $COL_GP_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_GP_LOG_ID INTEGER NOT NULL,
+                $COL_GP_SEQ INTEGER NOT NULL,
+                $COL_GP_TIMESTAMP INTEGER NOT NULL,
+                $COL_GP_LAT REAL NOT NULL,
+                $COL_GP_LNG REAL NOT NULL,
+                $COL_GP_ACCURACY REAL NOT NULL DEFAULT 0,
+                $COL_GP_CUMULATIVE_M REAL NOT NULL DEFAULT 0
+            )
+        """
+
+        private const val CREATE_INDEX_GPS_LOG =
+            "CREATE INDEX IF NOT EXISTS idx_gps_points_log ON $TABLE_GPS_POINTS ($COL_GP_LOG_ID)"
     }
 }

@@ -1,7 +1,16 @@
 package com.byeonghun.vehiclelog.ui
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +48,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,10 +57,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,21 +74,35 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.byeonghun.vehiclelog.data.VehicleLog
 import com.byeonghun.vehiclelog.data.VehicleLogRepository
+import com.byeonghun.vehiclelog.gps.GpsTracker
+import com.byeonghun.vehiclelog.gps.GpsTrackingService
+import com.byeonghun.vehiclelog.gps.GpsTrip
 import com.byeonghun.vehiclelog.util.CsvExporter
 import com.byeonghun.vehiclelog.util.Formats
+import com.byeonghun.vehiclelog.widget.TripWidgetProvider
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.YearMonth
 
 /**
  * 차량일지 간편양식 메인 화면.
- * 월별 목록·요약·검색·기록 추가/수정/삭제·CSV 내보내기를 한 화면에서 처리합니다.
+ * 월별 목록·요약·검색·기록 추가/수정/삭제·CSV 내보내기·GPS 주행 기록을 한 화면에서 처리합니다.
+ *
+ * [widgetAction]은 홈 화면 위젯의 주행 시작/종료 버튼을 눌러 앱이 열렸을 때 전달되는 동작입니다.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VehicleLogApp() {
+fun VehicleLogApp(
+    widgetAction: String? = null,
+    onWidgetActionHandled: () -> Unit = {},
+) {
     val context = LocalContext.current
     val repository = remember { VehicleLogRepository(context) }
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
 
     val currentMonth = remember { YearMonth.now() }
 
@@ -97,11 +124,168 @@ fun VehicleLogApp() {
     var deleteTarget by remember { mutableStateOf<VehicleLog?>(null) }
     var showExportMenu by remember { mutableStateOf(false) }
 
-    // 선택한 달이 바뀌거나 저장·삭제(refreshTick)가 일어나면 목록을 다시 읽습니다.
+    // GPS 주행 상태 (GpsTrackingService 가 갱신하는 StateFlow)
+    val gpsState by GpsTracker.state.collectAsState()
+    var pendingTrip by remember { mutableStateOf<GpsTrip?>(null) }
+    var showCancelGpsDialog by remember { mutableStateOf(false) }
+    var showLocationDeniedDialog by remember { mutableStateOf(false) }
+    var showGpsDisabledDialog by remember { mutableStateOf(false) }
+    var startRequestedAfterPermission by remember { mutableStateOf(false) }
+    var locationPermissionGrantedEvent by remember { mutableStateOf<Boolean?>(null) }
+    // 알림 권한은 한 번만 요청하고, 거부되면 다시 묻지 않습니다. (GPS 기록은 알림 권한 없이도 동작)
+    var notificationPermissionAsked by rememberSaveable { mutableStateOf(false) }
+
+    // 위치 권한(필수)과 알림 권한(Android 13+, 선택)을 함께 요청합니다.
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val fineGranted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            ) == PackageManager.PERMISSION_GRANTED
+        if (startRequestedAfterPermission) {
+            startRequestedAfterPermission = false
+            if (fineGranted) {
+                locationPermissionGrantedEvent = true
+            } else {
+                showLocationDeniedDialog = true
+            }
+        }
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // 알림 권한을 거부해도 GPS 기록은 계속 진행됩니다. (상단 알림만 표시되지 않음)
+    }
+
+    /** 선택한 달이 바뀌거나 저장·삭제(refreshTick)가 일어나면 목록을 다시 읽습니다. */
     LaunchedEffect(monthText, refreshTick) {
         val (startIso, endIso) = Formats.monthRange(month)
         monthLogs = repository.getLogsBetween(startIso, endIso)
         lastVehicleNo = repository.lastVehicleNo()
+    }
+
+    fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(context, "앱 설정을 열 수 없습니다.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 위치 권한·GPS 설정을 확인한 뒤 GPS 주행 기록을 시작합니다. */
+    fun beginTracking() {
+        val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val gpsEnabled = try {
+            locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+        } catch (e: Exception) {
+            false
+        }
+        if (!gpsEnabled) {
+            showGpsDisabledDialog = true
+            return
+        }
+        // Android 13+ 알림 권한은 상단 진행 알림 표시용이라 거부해도 기록은 시작합니다.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !notificationPermissionAsked &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionAsked = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        GpsTrackingService.start(context)
+    }
+
+    /** 주행 시작 요청: 정확한 위치 권한이 없으면 먼저 권한을 요청합니다. */
+    fun requestStartTracking() {
+        val fineGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (fineGranted) {
+            beginTracking()
+            return
+        }
+        startRequestedAfterPermission = true
+        val permissions = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            notificationPermissionAsked = true
+        }
+        locationPermissionLauncher.launch(permissions.toTypedArray())
+    }
+
+    /** 주행 종료 요청: 서비스가 측정 결과(finishedTrip)를 만들면 바텀시트가 자동으로 열립니다. */
+    fun requestStopTracking() {
+        if (GpsTracker.state.value.tracking) {
+            GpsTrackingService.stop(context)
+        }
+    }
+
+    /** 주행 취소: 측정값을 버리고 대기 상태로 돌아갑니다. */
+    fun requestCancelTracking() {
+        if (GpsTracker.state.value.tracking) {
+            GpsTrackingService.cancel(context)
+        }
+    }
+
+    // 위치 권한을 허용받은 직후 실제로 기록을 시작합니다.
+    LaunchedEffect(locationPermissionGrantedEvent) {
+        if (locationPermissionGrantedEvent == true) {
+            locationPermissionGrantedEvent = null
+            beginTracking()
+        }
+    }
+
+    // 서비스 시작 실패 같은 GPS 오류를 스낵바로 안내합니다.
+    LaunchedEffect(gpsState.errorMessage) {
+        val message = gpsState.errorMessage
+        if (message != null) {
+            GpsTracker.clearError()
+            snackbarHostState.showSnackbar(message = message, withDismissAction = true)
+        }
+    }
+
+    // 주행 종료 → 측정값(거리·출발/도착 시각·포인트 수)을 가진 기록 바텀시트를 자동으로 엽니다.
+    LaunchedEffect(gpsState.finishedTrip) {
+        val trip = gpsState.finishedTrip
+        if (trip != null) {
+            pendingTrip = trip
+            if (!showEditor) {
+                editingId = null
+                showEditor = true
+            }
+            GpsTracker.consumeFinishedTrip()
+        }
+    }
+
+    // 홈 화면 위젯의 주행 시작/종료 버튼 처리 (앱이 화면에 보일 때 실행되므로 FGS 제한에 걸리지 않음)
+    LaunchedEffect(widgetAction) {
+        if (widgetAction == null) return@LaunchedEffect
+        // 위젯 탭으로 앱이 막 열린 직후에도 액티비티가 완전히 화면에 올라온 뒤 처리되도록 잠깐 기다립니다.
+        delay(300L)
+        when (widgetAction) {
+            TripWidgetProvider.ACTION_START_TRIP -> {
+                requestStartTracking()
+                onWidgetActionHandled()
+            }
+            TripWidgetProvider.ACTION_STOP_TRIP -> {
+                requestStopTracking()
+                onWidgetActionHandled()
+            }
+            else -> onWidgetActionHandled()
+        }
     }
 
     val visibleLogs = remember(monthLogs, searchQuery) {
@@ -140,24 +324,119 @@ fun VehicleLogApp() {
         EditLogSheet(
             initialLog = editingLog,
             defaultVehicleNo = lastVehicleNo,
+            gpsTrip = pendingTrip,
+            gpsState = gpsState,
+            onStartTracking = { requestStartTracking() },
+            onStopTracking = { requestStopTracking() },
+            onCancelTracking = { showCancelGpsDialog = true },
             onDismiss = {
                 showEditor = false
                 editingId = null
+                pendingTrip = null
             },
-            onSave = { saved ->
+            onSave = { saved, gpsPoints ->
                 val message = if (saved.id == 0L) {
-                    repository.insert(saved)
-                    "기록을 저장했습니다."
+                    repository.insert(saved, gpsPoints)
+                    if (gpsPoints != null) {
+                        "기록을 저장했습니다. (GPS 포인트 ${gpsPoints.size}건 포함)"
+                    } else {
+                        "기록을 저장했습니다."
+                    }
                 } else {
-                    repository.update(saved)
-                    "기록을 수정했습니다."
+                    repository.update(saved, gpsPoints)
+                    if (gpsPoints != null) {
+                        "기록을 수정했습니다. (GPS 포인트 ${gpsPoints.size}건 포함)"
+                    } else {
+                        "기록을 수정했습니다."
+                    }
                 }
                 showEditor = false
                 editingId = null
+                pendingTrip = null
                 // 저장한 기록의 날짜가 있는 달로 이동해 목록에서 바로 확인하게 합니다.
                 monthText = Formats.yearMonthFromIso(saved.date).toString()
                 refreshTick++
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
+    if (showCancelGpsDialog) {
+        AlertDialog(
+            onDismissRequest = { showCancelGpsDialog = false },
+            title = { Text("주행 기록 취소") },
+            text = { Text("지금까지 측정한 주행거리를 저장하지 않고 취소할까요?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCancelGpsDialog = false
+                        requestCancelTracking()
+                        Toast.makeText(context, "GPS 주행 기록을 취소했습니다.", Toast.LENGTH_SHORT).show()
+                    },
+                ) {
+                    Text(
+                        text = "취소하기",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelGpsDialog = false }) { Text("계속 기록") }
+            },
+        )
+    }
+
+    if (showLocationDeniedDialog) {
+        AlertDialog(
+            onDismissRequest = { showLocationDeniedDialog = false },
+            title = { Text("위치 권한이 필요해요") },
+            text = {
+                Text(
+                    "GPS 주행거리를 기록하려면 '정확한 위치' 권한이 필요해요.\n" +
+                        "설정 > 앱 > 차량일지 > 권한에서 위치를 '허용'으로 바꿔 주세요."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showLocationDeniedDialog = false
+                        openAppSettings()
+                    },
+                ) {
+                    Text("앱 설정 열기", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLocationDeniedDialog = false }) { Text("닫기") }
+            },
+        )
+    }
+
+    if (showGpsDisabledDialog) {
+        AlertDialog(
+            onDismissRequest = { showGpsDisabledDialog = false },
+            title = { Text("GPS가 꺼져 있어요") },
+            text = { Text("위치 서비스(GPS)를 켜야 주행거리를 자동으로 기록할 수 있어요.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showGpsDisabledDialog = false
+                        try {
+                            context.startActivity(
+                                Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "위치 설정을 열 수 없습니다.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) {
+                    Text("설정 열기", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGpsDisabledDialog = false }) { Text("닫기") }
             },
         )
     }
@@ -201,6 +480,7 @@ fun VehicleLogApp() {
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text(text = "차량일지", fontWeight = FontWeight.Bold) },
@@ -254,6 +534,7 @@ fun VehicleLogApp() {
             ExtendedFloatingActionButton(
                 onClick = {
                     editingId = null
+                    pendingTrip = null
                     showEditor = true
                 },
                 icon = { Icon(imageVector = Icons.Filled.Add, contentDescription = null) },
@@ -277,6 +558,16 @@ fun VehicleLogApp() {
                 onPrevious = { monthText = month.minusMonths(1).toString() },
                 onNext = { monthText = month.plusMonths(1).toString() },
                 onToday = { monthText = currentMonth.toString() },
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // GPS 주행 카드 (요약 카드 바로 위)
+            GpsDriveCard(
+                state = gpsState,
+                onStart = { requestStartTracking() },
+                onStop = { requestStopTracking() },
+                onCancel = { showCancelGpsDialog = true },
             )
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -340,6 +631,7 @@ fun VehicleLogApp() {
                             log = log,
                             onClick = {
                                 editingId = log.id
+                                pendingTrip = null
                                 showEditor = true
                             },
                             onDelete = { deleteTarget = log },
@@ -540,6 +832,21 @@ private fun LogCard(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        if (log.gpsMeasured) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    text = "GPS",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                                 )
                             }
                         }

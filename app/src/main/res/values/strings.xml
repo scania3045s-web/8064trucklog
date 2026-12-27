@@ -1,4 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">차량일지</string>
+
+    <!-- 홈 화면 위젯: 차량일지 주행 기록 -->
+    <string name="widget_name">차량일지 주행 기록</string>
+    <string name="widget_description">바탕화면에서 주행 시작·종료를 누르고 GPS 주행거리를 자동으로 기록합니다.</string>
+    <string name="widget_title_idle">차량일지</string>
+    <string name="widget_title_tracking">차량일지 · 기록 중</string>
+    <string name="widget_status_idle">GPS 대기 중</string>
+    <string name="widget_btn_start">주행 시작</string>
+    <string name="widget_btn_stop">주행 종료</string>
 </resources>

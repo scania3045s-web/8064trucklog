@@ -7,11 +7,13 @@ import androidx.core.content.FileProvider
 import com.byeonghun.vehiclelog.data.VehicleLog
 import java.io.File
 import java.time.YearMonth
+import java.util.Locale
 
 /**
  * 차량일지를 CSV 파일로 만들어 공유 Intent를 생성합니다.
  * - UTF-8 BOM(\uFEFF)을 앞에 붙여 엑셀에서 한글이 깨지지 않게 합니다.
  * - 파일은 cacheDir/exports/ 에 저장하고 FileProvider로 안전하게 공유합니다.
+ * - v1.1: 기존 11개 컬럼 뒤에 GPS 관련 컬럼 5개를 덧붙입니다. (기존 엑셀 서식·자동화와 호환 유지)
  */
 object CsvExporter {
 
@@ -20,6 +22,7 @@ object CsvExporter {
     private val headers = listOf(
         "번호", "날짜", "차량번호", "구간/용도", "시작km", "종료km", "주행거리(km)",
         "주유비(원)", "기타경비(원)", "경비합계(원)", "메모",
+        "GPS측정", "GPS출발", "GPS도착", "GPS거리(m)", "GPS포인트수",
     )
 
     fun buildCsv(logs: List<VehicleLog>): String {
@@ -27,6 +30,7 @@ object CsvExporter {
         builder.append(UTF8_BOM)
         builder.append(headers.joinToString(separator = ",") { escape(it) }).append("\r\n")
         logs.forEachIndexed { index, log ->
+            val gps = log.gpsMeasured
             val row = listOf(
                 (index + 1).toString(),
                 log.date,
@@ -39,6 +43,11 @@ object CsvExporter {
                 log.otherCost.toString(),
                 log.expenseTotal.toString(),
                 log.memo,
+                if (gps) "Y" else "",
+                if (gps && log.gpsStartAt > 0L) Formats.dateTimeFromMillis(log.gpsStartAt) else "",
+                if (gps && log.gpsEndAt > 0L) Formats.dateTimeFromMillis(log.gpsEndAt) else "",
+                if (gps) String.format(Locale.US, "%.1f", log.gpsDistanceM) else "",
+                if (gps) log.gpsPointCount.toString() else "",
             )
             builder.append(row.joinToString(separator = ",") { escape(it) }).append("\r\n")
         }

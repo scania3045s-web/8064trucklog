@@ -1,6 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- GPS 주행거리 자동 기록 (v1.1) -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- GPS가 없는 기기에서도 설치할 수 있게 필수 기능으로는 두지 않습니다. -->
+    <uses-feature
+        android:name="android.hardware.location.gps"
+        android:required="false" />
+
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
@@ -20,6 +32,25 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- GPS 주행 기록 Foreground Service (내비를 켜거나 화면이 꺼져도 계속 기록) -->
+        <service
+            android:name=".gps.GpsTrackingService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- 홈 화면 위젯: 차량일지 주행 기록 (바탕화면에서 주행 시작·종료) -->
+        <receiver
+            android:name=".widget.TripWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/trip_widget_info" />
+        </receiver>
 
         <!-- CSV 내보내기 파일을 다른 앱(엑셀, 카카오톡, 이메일 등)과 안전하게 공유하기 위한 FileProvider -->
         <provider

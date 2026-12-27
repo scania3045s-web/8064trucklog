@@ -3,9 +3,11 @@ package com.byeonghun.vehiclelog.data
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
 
 /**
  * SQLite에 저장된 차량일지를 읽고 쓰는 저장소.
+ * GPS 포인트 로그(gps_points)도 같은 저장소에서 함께 저장·삭제합니다.
  */
 class VehicleLogRepository(context: Context) {
 
@@ -40,27 +42,129 @@ class VehicleLogRepository(context: Context) {
         return ""
     }
 
-    fun insert(log: VehicleLog): Long {
-        val values = log.toContentValues(isNew = true)
-        return helper.writableDatabase.insert(VehicleLogDbHelper.TABLE_LOGS, null, values)
+    /**
+     * 기록 1건을 저장합니다. [gpsPoints]가 있으면 같은 트랜잭션에서 GPS 포인트 로그도 함께 저장합니다.
+     * @return 새로 생성된 vehicle_logs.id (실패 시 -1)
+     */
+    fun insert(log: VehicleLog, gpsPoints: List<GpsPoint>? = null): Long {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val id = db.insert(VehicleLogDbHelper.TABLE_LOGS, null, log.toContentValues(isNew = true))
+            if (id != -1L && gpsPoints != null) {
+                replaceGpsPoints(db, id, gpsPoints)
+            }
+            db.setTransactionSuccessful()
+            return id
+        } finally {
+            db.endTransaction()
+        }
     }
 
-    fun update(log: VehicleLog): Int {
-        val values = log.toContentValues(isNew = false)
-        return helper.writableDatabase.update(
-            VehicleLogDbHelper.TABLE_LOGS,
-            values,
-            "${VehicleLogDbHelper.COL_ID} = ?",
-            arrayOf(log.id.toString()),
-        )
+    /**
+     * 기록 1건을 수정합니다. [gpsPoints]가 있으면 기존 GPS 포인트 로그를 새 측정값으로 교체합니다.
+     * (gpsPoints == null 이면 기존 GPS 포인트 로그는 그대로 유지합니다.)
+     */
+    fun update(log: VehicleLog, gpsPoints: List<GpsPoint>? = null): Int {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val rows = db.update(
+                VehicleLogDbHelper.TABLE_LOGS,
+                log.toContentValues(isNew = false),
+                "${VehicleLogDbHelper.COL_ID} = ?",
+                arrayOf(log.id.toString()),
+            )
+            if (rows > 0 && gpsPoints != null) {
+                replaceGpsPoints(db, log.id, gpsPoints)
+            }
+            db.setTransactionSuccessful()
+            return rows
+        } finally {
+            db.endTransaction()
+        }
     }
 
+    /** 기록과 연결된 GPS 포인트 로그를 함께 삭제합니다. */
     fun delete(id: Long): Int {
-        return helper.writableDatabase.delete(
-            VehicleLogDbHelper.TABLE_LOGS,
-            "${VehicleLogDbHelper.COL_ID} = ?",
-            arrayOf(id.toString()),
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(
+                VehicleLogDbHelper.TABLE_GPS_POINTS,
+                "${VehicleLogDbHelper.COL_GP_LOG_ID} = ?",
+                arrayOf(id.toString()),
+            )
+            val rows = db.delete(
+                VehicleLogDbHelper.TABLE_LOGS,
+                "${VehicleLogDbHelper.COL_ID} = ?",
+                arrayOf(id.toString()),
+            )
+            db.setTransactionSuccessful()
+            return rows
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 특정 기록에 저장된 GPS 포인트 로그를 순번(seq) 오름차순으로 반환합니다. */
+    fun getGpsPoints(logId: Long): List<GpsPoint> {
+        val result = ArrayList<GpsPoint>()
+        helper.readableDatabase.query(
+            VehicleLogDbHelper.TABLE_GPS_POINTS,
+            null,
+            "${VehicleLogDbHelper.COL_GP_LOG_ID} = ?",
+            arrayOf(logId.toString()),
+            null,
+            null,
+            "${VehicleLogDbHelper.COL_GP_SEQ} ASC",
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    GpsPoint(
+                        logId = cursor.getLong(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_LOG_ID)),
+                        seq = cursor.getInt(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_SEQ)),
+                        timestamp = cursor.getLong(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_TIMESTAMP)),
+                        lat = cursor.getDouble(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_LAT)),
+                        lng = cursor.getDouble(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_LNG)),
+                        accuracy = cursor.getDouble(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_ACCURACY)).toFloat(),
+                        cumulativeM = cursor.getDouble(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_GP_CUMULATIVE_M)),
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /** 특정 기록에 저장된 GPS 포인트 개수를 반환합니다. */
+    fun getGpsPointCount(logId: Long): Int {
+        val sql = "SELECT COUNT(*) FROM ${VehicleLogDbHelper.TABLE_GPS_POINTS} " +
+            "WHERE ${VehicleLogDbHelper.COL_GP_LOG_ID} = ?"
+        helper.readableDatabase.rawQuery(sql, arrayOf(logId.toString())).use { cursor ->
+            if (cursor.moveToFirst()) return cursor.getInt(0)
+        }
+        return 0
+    }
+
+    /** 기존 GPS 포인트를 지우고 새 포인트 목록으로 교체합니다. (이미 트랜잭션 안에서 호출) */
+    private fun replaceGpsPoints(db: SQLiteDatabase, logId: Long, points: List<GpsPoint>) {
+        db.delete(
+            VehicleLogDbHelper.TABLE_GPS_POINTS,
+            "${VehicleLogDbHelper.COL_GP_LOG_ID} = ?",
+            arrayOf(logId.toString()),
         )
+        points.forEachIndexed { index, point ->
+            val values = ContentValues().apply {
+                put(VehicleLogDbHelper.COL_GP_LOG_ID, logId)
+                put(VehicleLogDbHelper.COL_GP_SEQ, if (point.seq > 0) point.seq else index + 1)
+                put(VehicleLogDbHelper.COL_GP_TIMESTAMP, point.timestamp)
+                put(VehicleLogDbHelper.COL_GP_LAT, point.lat)
+                put(VehicleLogDbHelper.COL_GP_LNG, point.lng)
+                put(VehicleLogDbHelper.COL_GP_ACCURACY, point.accuracy.toDouble())
+                put(VehicleLogDbHelper.COL_GP_CUMULATIVE_M, point.cumulativeM)
+            }
+            db.insert(VehicleLogDbHelper.TABLE_GPS_POINTS, null, values)
+        }
     }
 
     private fun queryLogs(selection: String?, selectionArgs: Array<String>?): List<VehicleLog> {
@@ -95,6 +199,11 @@ class VehicleLogRepository(context: Context) {
             put(VehicleLogDbHelper.COL_FUEL_COST, fuelCost)
             put(VehicleLogDbHelper.COL_OTHER_COST, otherCost)
             put(VehicleLogDbHelper.COL_MEMO, memo)
+            put(VehicleLogDbHelper.COL_GPS_MEASURED, if (gpsMeasured) 1 else 0)
+            put(VehicleLogDbHelper.COL_GPS_START_AT, gpsStartAt)
+            put(VehicleLogDbHelper.COL_GPS_END_AT, gpsEndAt)
+            put(VehicleLogDbHelper.COL_GPS_POINT_COUNT, gpsPointCount)
+            put(VehicleLogDbHelper.COL_GPS_DISTANCE_M, gpsDistanceM)
             if (isNew) {
                 put(VehicleLogDbHelper.COL_CREATED_AT, now)
             }
@@ -114,6 +223,27 @@ class VehicleLogRepository(context: Context) {
             fuelCost = getLong(getColumnIndexOrThrow(VehicleLogDbHelper.COL_FUEL_COST)),
             otherCost = getLong(getColumnIndexOrThrow(VehicleLogDbHelper.COL_OTHER_COST)),
             memo = getString(getColumnIndexOrThrow(VehicleLogDbHelper.COL_MEMO)) ?: "",
+            gpsMeasured = getIntOrZero(VehicleLogDbHelper.COL_GPS_MEASURED) != 0,
+            gpsStartAt = getLongOrZero(VehicleLogDbHelper.COL_GPS_START_AT),
+            gpsEndAt = getLongOrZero(VehicleLogDbHelper.COL_GPS_END_AT),
+            gpsPointCount = getIntOrZero(VehicleLogDbHelper.COL_GPS_POINT_COUNT),
+            gpsDistanceM = getDoubleOrZero(VehicleLogDbHelper.COL_GPS_DISTANCE_M),
         )
+    }
+
+    // GPS 컬럼이 없는 예외적인 DB라도 앱이 죽지 않도록 기본값을 돌려주는 보조 읽기 함수
+    private fun Cursor.getLongOrZero(column: String): Long {
+        val index = getColumnIndex(column)
+        return if (index >= 0 && !isNull(index)) getLong(index) else 0L
+    }
+
+    private fun Cursor.getIntOrZero(column: String): Int {
+        val index = getColumnIndex(column)
+        return if (index >= 0 && !isNull(index)) getInt(index) else 0
+    }
+
+    private fun Cursor.getDoubleOrZero(column: String): Double {
+        val index = getColumnIndex(column)
+        return if (index >= 0 && !isNull(index)) getDouble(index) else 0.0
     }
 }
