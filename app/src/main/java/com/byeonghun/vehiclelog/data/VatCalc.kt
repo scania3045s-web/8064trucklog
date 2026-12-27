@@ -48,4 +48,18 @@ object VatCalc {
      */
     fun inputFromStored(mode: VatMode, fareWon: Long, vatWon: Long): Long =
         if (mode == VatMode.INCLUDED) fareWon + vatWon else fareWon
+
+    /**
+     * v1.3: 저장된 공급가액만으로 EditSheet 운임 입력 칸에 넣을 금액을 복원합니다.
+     * (주거래처의 최근 운임을 불러올 때 사용)
+     * - INCLUDED: 입력 금액은 합계이므로 공급가 × 1.1 반올림
+     * - EXCLUDED / NONE: 공급가 그대로
+     */
+    fun inputFromSupply(mode: VatMode, fareWon: Long): Long {
+        val supply = if (fareWon < 0L) 0L else fareWon
+        return when (mode) {
+            VatMode.INCLUDED -> Math.round(supply * 1.1)
+            VatMode.EXCLUDED, VatMode.NONE -> supply
+        }
+    }
 }

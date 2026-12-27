@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -45,6 +47,7 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -75,12 +78,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.byeonghun.vehiclelog.data.SavedClient
 import com.byeonghun.vehiclelog.data.VatMode
 import com.byeonghun.vehiclelog.data.VehicleLog
 import com.byeonghun.vehiclelog.data.VehicleLogRepository
 import com.byeonghun.vehiclelog.gps.GpsTracker
 import com.byeonghun.vehiclelog.gps.GpsTrackingService
 import com.byeonghun.vehiclelog.gps.GpsTrip
+import com.byeonghun.vehiclelog.ocr.DashboardOcr
 import com.byeonghun.vehiclelog.util.CsvExporter
 import com.byeonghun.vehiclelog.util.Formats
 import com.byeonghun.vehiclelog.widget.TripWidgetProvider
@@ -125,6 +130,13 @@ fun VehicleLogApp(
     var deleteTarget by remember { mutableStateOf<VehicleLog?>(null) }
     var showExportMenu by remember { mutableStateOf(false) }
 
+    // v1.3: 주거래처 목록 (기록을 저장·삭제할 때마다 다시 읽습니다)
+    var savedClients by remember { mutableStateOf<List<SavedClient>>(emptyList()) }
+    // v1.3: 메인 `📷 계기판` 버튼으로 고른 사진 Uri — 시트가 열리면 바로 OCR을 시작합니다.
+    var ocrStartUriText by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var showQuickOcrDialog by remember { mutableStateOf(false) }
+
     // GPS 주행 상태 (GpsTrackingService 가 갱신하는 StateFlow)
     val gpsState by GpsTracker.state.collectAsState()
     var pendingTrip by remember { mutableStateOf<GpsTrip?>(null) }
@@ -160,11 +172,54 @@ fun VehicleLogApp(
         // 알림 권한을 거부해도 GPS 기록은 계속 진행됩니다. (상단 알림만 표시되지 않음)
     }
 
+    /** 메인 화면 `📷 계기판` 버튼으로 고른 사진으로 새 기록 시트를 바로 열고 OCR을 시작합니다. */
+    fun openEditorWithOcr(uri: Uri) {
+        editingId = null
+        pendingTrip = null
+        ocrStartUriText = uri.toString()
+        showEditor = true
+    }
+
+    // v1.3: 메인 화면에서 바로 계기판 사진을 찍거나 골라 새 기록을 시작합니다.
+    val quickOcrGalleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) openEditorWithOcr(uri)
+    }
+    val quickOcrCameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = quickCameraUri
+        quickCameraUri = null
+        if (success && uri != null) openEditorWithOcr(uri)
+    }
+
+    fun launchQuickOcrCamera() {
+        try {
+            val uri = DashboardOcr.newCameraUri(context)
+            quickCameraUri = uri
+            quickOcrCameraLauncher.launch(uri)
+        } catch (e: Exception) {
+            Toast.makeText(context, "카메라를 열 수 없어요. 갤러리에서 사진을 골라 주세요.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun launchQuickOcrGallery() {
+        try {
+            quickOcrGalleryLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(context, "사진을 고를 수 없어요. 다시 시도해 주세요.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     /** 선택한 달이 바뀌거나 저장·삭제(refreshTick)가 일어나면 목록을 다시 읽습니다. */
     LaunchedEffect(monthText, refreshTick) {
         val (startIso, endIso) = Formats.monthRange(month)
         monthLogs = repository.getLogsBetween(startIso, endIso)
         lastVehicleNo = repository.lastVehicleNo()
+        savedClients = repository.getSavedClients()
     }
 
     fun openAppSettings() {
@@ -263,6 +318,7 @@ fun VehicleLogApp(
         val trip = gpsState.finishedTrip
         if (trip != null) {
             pendingTrip = trip
+            ocrStartUriText = null
             if (!showEditor) {
                 editingId = null
                 showEditor = true
@@ -327,6 +383,12 @@ fun VehicleLogApp(
             defaultVehicleNo = lastVehicleNo,
             gpsTrip = pendingTrip,
             gpsState = gpsState,
+            initialOcrUri = ocrStartUriText?.let { Uri.parse(it) },
+            savedClients = savedClients,
+            onDeleteSavedClient = { name ->
+                repository.deleteClient(name)
+                savedClients = repository.getSavedClients()
+            },
             onStartTracking = { requestStartTracking() },
             onStopTracking = { requestStopTracking() },
             onCancelTracking = { showCancelGpsDialog = true },
@@ -334,6 +396,7 @@ fun VehicleLogApp(
                 showEditor = false
                 editingId = null
                 pendingTrip = null
+                ocrStartUriText = null
             },
             onSave = { saved, gpsPoints ->
                 val message = if (saved.id == 0L) {
@@ -354,6 +417,7 @@ fun VehicleLogApp(
                 showEditor = false
                 editingId = null
                 pendingTrip = null
+                ocrStartUriText = null
                 // 저장한 기록의 날짜가 있는 달로 이동해 목록에서 바로 확인하게 합니다.
                 monthText = Formats.yearMonthFromIso(saved.date).toString()
                 refreshTick++
@@ -479,6 +543,51 @@ fun VehicleLogApp(
         )
     }
 
+    // v1.3: 메인 화면 `📷 계기판` 버튼 → 카메라/갤러리 선택 대화상자
+    if (showQuickOcrDialog) {
+        AlertDialog(
+            onDismissRequest = { showQuickOcrDialog = false },
+            title = { Text("계기판 사진으로 기록") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "계기판 사진을 찍거나 갤러리에서 고르면 주행거리·연비·속도를 자동으로 읽어 새 기록으로 채워 드려요.\n사진은 휴대폰 안에서만 읽고 어디로도 보내지 않아요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = {
+                            showQuickOcrDialog = false
+                            launchQuickOcrCamera()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("📷 카메라로 찍기", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showQuickOcrDialog = false
+                            launchQuickOcrGallery()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("🖼️ 갤러리에서 고르기", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showQuickOcrDialog = false }) { Text("취소") }
+            },
+        )
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -491,6 +600,18 @@ fun VehicleLogApp(
                     actionIconContentColor = MaterialTheme.colorScheme.onPrimary,
                 ),
                 actions = {
+                    TextButton(
+                        onClick = { showQuickOcrDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text(
+                            text = "📷 계기판",
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                    }
                     Box {
                         IconButton(onClick = { showExportMenu = true }) {
                             Icon(
@@ -536,6 +657,7 @@ fun VehicleLogApp(
                 onClick = {
                     editingId = null
                     pendingTrip = null
+                    ocrStartUriText = null
                     showEditor = true
                 },
                 icon = { Icon(imageVector = Icons.Filled.Add, contentDescription = null) },
@@ -633,6 +755,7 @@ fun VehicleLogApp(
                             onClick = {
                                 editingId = log.id
                                 pendingTrip = null
+                                ocrStartUriText = null
                                 showEditor = true
                             },
                             onDelete = { deleteTarget = log },

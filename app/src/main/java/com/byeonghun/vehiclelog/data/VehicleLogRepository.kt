@@ -86,6 +86,7 @@ class VehicleLogRepository(context: Context) {
 
     /**
      * 기록 1건을 저장합니다. [gpsPoints]가 있으면 같은 트랜잭션에서 GPS 포인트 로그도 함께 저장합니다.
+     * v1.3: 거래처 이름이 비어 있지 않으면 주거래처(saved_clients)에도 자동 저장(use_count 증가)합니다.
      * @return 새로 생성된 vehicle_logs.id (실패 시 -1)
      */
     fun insert(log: VehicleLog, gpsPoints: List<GpsPoint>? = null): Long {
@@ -93,8 +94,14 @@ class VehicleLogRepository(context: Context) {
         db.beginTransaction()
         try {
             val id = db.insert(VehicleLogDbHelper.TABLE_LOGS, null, log.toContentValues(isNew = true))
-            if (id != -1L && gpsPoints != null) {
-                replaceGpsPoints(db, id, gpsPoints)
+            if (id != -1L) {
+                if (gpsPoints != null) {
+                    replaceGpsPoints(db, id, gpsPoints)
+                }
+                val clientName = log.clientName.trim()
+                if (clientName.isNotEmpty()) {
+                    upsertClient(db, clientName, log.route.trim(), log.fareWon, log.vatModeKind)
+                }
             }
             db.setTransactionSuccessful()
             return id
@@ -106,6 +113,7 @@ class VehicleLogRepository(context: Context) {
     /**
      * 기록 1건을 수정합니다. [gpsPoints]가 있으면 기존 GPS 포인트 로그를 새 측정값으로 교체합니다.
      * (gpsPoints == null 이면 기존 GPS 포인트 로그는 그대로 유지합니다.)
+     * v1.3: 거래처 이름이 비어 있지 않으면 주거래처(saved_clients)의 최근 조건과 use_count 도 갱신합니다.
      */
     fun update(log: VehicleLog, gpsPoints: List<GpsPoint>? = null): Int {
         val db = helper.writableDatabase
@@ -117,8 +125,14 @@ class VehicleLogRepository(context: Context) {
                 "${VehicleLogDbHelper.COL_ID} = ?",
                 arrayOf(log.id.toString()),
             )
-            if (rows > 0 && gpsPoints != null) {
-                replaceGpsPoints(db, log.id, gpsPoints)
+            if (rows > 0) {
+                if (gpsPoints != null) {
+                    replaceGpsPoints(db, log.id, gpsPoints)
+                }
+                val clientName = log.clientName.trim()
+                if (clientName.isNotEmpty()) {
+                    upsertClient(db, clientName, log.route.trim(), log.fareWon, log.vatModeKind)
+                }
             }
             db.setTransactionSuccessful()
             return rows
@@ -207,6 +221,129 @@ class VehicleLogRepository(context: Context) {
             }
             db.insert(VehicleLogDbHelper.TABLE_GPS_POINTS, null, values)
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.3: 주거래처(자주 쓰는 거래처) 자동저장·불러오기
+    // ---------------------------------------------------------------------
+
+    /**
+     * 주거래처 목록을 자주 쓴 순(use_count 내림차순), 같으면 최근 사용 순(last_used_at 내림차순)으로
+     * 반환합니다.
+     */
+    fun getSavedClients(): List<SavedClient> {
+        val result = ArrayList<SavedClient>()
+        val orderBy = "${VehicleLogDbHelper.COL_SC_USE_COUNT} DESC, " +
+            "${VehicleLogDbHelper.COL_SC_LAST_USED_AT} DESC, " +
+            "${VehicleLogDbHelper.COL_SC_NAME} ASC"
+        helper.readableDatabase.query(
+            VehicleLogDbHelper.TABLE_SAVED_CLIENTS,
+            null,
+            null,
+            null,
+            null,
+            null,
+            orderBy,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    SavedClient(
+                        name = cursor.getString(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_SC_NAME)) ?: "",
+                        lastRoute = cursor.getString(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_SC_LAST_ROUTE)) ?: "",
+                        lastFareWon = cursor.getLong(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_SC_LAST_FARE_WON)),
+                        lastVatMode = VatMode.fromCode(
+                            cursor.getString(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_SC_LAST_VAT_MODE)),
+                        ).code,
+                        useCount = cursor.getInt(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_SC_USE_COUNT)),
+                        lastUsedAt = cursor.getLong(cursor.getColumnIndexOrThrow(VehicleLogDbHelper.COL_SC_LAST_USED_AT)),
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /**
+     * 거래처를 주거래처 목록에 자동 저장합니다. (기록 저장 시 [insert]/[update] 가 자동 호출)
+     * - 처음 보는 거래처: use_count = 1 로 추가
+     * - 이미 있는 거래처: use_count + 1, 최근 구간·공급가·부가세 구분·사용 시각을 갱신
+     * @return 저장했으면 true, 이름이 비어 있으면 false
+     */
+    fun upsertClient(
+        name: String,
+        lastRoute: String,
+        lastFareWon: Long,
+        vatMode: VatMode,
+        usedAt: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val trimmed = name.trim().take(30)
+        if (trimmed.isEmpty()) return false
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            upsertClient(db, trimmed, lastRoute.trim(), lastFareWon, vatMode, usedAt)
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 이미 트랜잭션 안에서 호출하는 주거래처 upsert. (ON CONFLICT UPSERT 는 오래된 SQLite 에서 못 써서 조회 후 갱신) */
+    private fun upsertClient(
+        db: SQLiteDatabase,
+        name: String,
+        lastRoute: String,
+        lastFareWon: Long,
+        vatMode: VatMode,
+        usedAt: Long = System.currentTimeMillis(),
+    ) {
+        val existingCount: Int? = db.rawQuery(
+            "SELECT ${VehicleLogDbHelper.COL_SC_USE_COUNT} FROM ${VehicleLogDbHelper.TABLE_SAVED_CLIENTS} " +
+                "WHERE ${VehicleLogDbHelper.COL_SC_NAME} = ?",
+            arrayOf(name),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else null
+        }
+        if (existingCount != null) {
+            val values = ContentValues().apply {
+                put(VehicleLogDbHelper.COL_SC_LAST_ROUTE, lastRoute)
+                put(VehicleLogDbHelper.COL_SC_LAST_FARE_WON, lastFareWon)
+                put(VehicleLogDbHelper.COL_SC_LAST_VAT_MODE, vatMode.code)
+                put(VehicleLogDbHelper.COL_SC_USE_COUNT, existingCount + 1)
+                put(VehicleLogDbHelper.COL_SC_LAST_USED_AT, usedAt)
+            }
+            db.update(
+                VehicleLogDbHelper.TABLE_SAVED_CLIENTS,
+                values,
+                "${VehicleLogDbHelper.COL_SC_NAME} = ?",
+                arrayOf(name),
+            )
+        } else {
+            val values = ContentValues().apply {
+                put(VehicleLogDbHelper.COL_SC_NAME, name)
+                put(VehicleLogDbHelper.COL_SC_LAST_ROUTE, lastRoute)
+                put(VehicleLogDbHelper.COL_SC_LAST_FARE_WON, lastFareWon)
+                put(VehicleLogDbHelper.COL_SC_LAST_VAT_MODE, vatMode.code)
+                put(VehicleLogDbHelper.COL_SC_USE_COUNT, 1)
+                put(VehicleLogDbHelper.COL_SC_LAST_USED_AT, usedAt)
+            }
+            db.insert(VehicleLogDbHelper.TABLE_SAVED_CLIENTS, null, values)
+        }
+    }
+
+    /**
+     * 주거래처 목록에서만 제거합니다.
+     * 이미 저장된 운행 기록의 거래처 이름(client_name)은 그대로 둡니다.
+     */
+    fun deleteClient(name: String): Int {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return 0
+        return helper.writableDatabase.delete(
+            VehicleLogDbHelper.TABLE_SAVED_CLIENTS,
+            "${VehicleLogDbHelper.COL_SC_NAME} = ?",
+            arrayOf(trimmed),
+        )
     }
 
     private fun queryLogs(selection: String?, selectionArgs: Array<String>?): List<VehicleLog> {

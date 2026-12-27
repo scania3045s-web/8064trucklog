@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- GPS 주행거리 자동 기록 (v1.1) -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -7,6 +8,16 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- v1.3: 계기판 OCR(ML Kit 번들 모델)은 100% 온디바이스로 동작합니다.
+         ML Kit이 함께 끌어오는 Google datatransport(사용 통계 업로더)가 INTERNET 권한을
+         자동으로 합치지 못하게 막아, 계기판 사진·기록이 어디로도 나가지 않음을 OS 수준에서 보장합니다. -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
 
     <!-- GPS가 없는 기기에서도 설치할 수 있게 필수 기능으로는 두지 않습니다. -->
     <uses-feature
@@ -51,6 +62,18 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/trip_widget_info" />
         </receiver>
+
+        <!-- v1.3: ML Kit telemetry(datatransport)의 백그라운드 업로드 컴포넌트 제거.
+             온디바이스 OCR은 이 통계 파이프라인을 쓰지 않습니다. -->
+        <service
+            android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery"
+            tools:node="remove" />
+        <service
+            android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService"
+            tools:node="remove" />
+        <receiver
+            android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver"
+            tools:node="remove" />
 
         <!-- CSV 내보내기 파일을 다른 앱(엑셀, 카카오톡, 이메일 등)과 안전하게 공유하기 위한 FileProvider -->
         <provider
