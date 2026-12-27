@@ -7,6 +7,10 @@ package com.byeonghun.vehiclelog.data
  *
  * v1.1(GPS 자동 기록)부터는 gpsMeasured 이하 필드가 추가되었습니다.
  * 기존 v1.0 기록은 gpsMeasured = false 로 읽힙니다.
+ *
+ * v1.2(운임·부가세·거래처)부터는 fareWon / vatMode / vatWon / clientName 이 추가되었습니다.
+ * - [fareWon]은 항상 **공급가액**, [vatWon]은 **부가세 금액**을 저장합니다. (합계 = fareWon + vatWon)
+ * - 기존 v1.0/v1.1 기록은 fareWon = 0, vatMode = "NONE", vatWon = 0, clientName = "" 으로 읽힙니다.
  */
 data class VehicleLog(
     val id: Long = 0L,
@@ -29,16 +33,33 @@ data class VehicleLog(
     val gpsPointCount: Int = 0,
     /** GPS로 측정한 정확한 거리(미터). 소수점 반올림 전 값입니다. */
     val gpsDistanceM: Double = 0.0,
+    /** v1.2: 운임 공급가액(원). 부가세 별도면 입력액, 포함이면 역산한 공급가가 저장됩니다. */
+    val fareWon: Long = 0L,
+    /** v1.2: 부가세 구분 코드 ('EXCLUDED' 별도 10% / 'INCLUDED' 포함 / 'NONE' 없음). 기본값은 없음 */
+    val vatMode: String = VatMode.NONE.code,
+    /** v1.2: 부가세 금액(원) */
+    val vatWon: Long = 0L,
+    /** v1.2: 거래처 (선택) */
+    val clientName: String = "",
 ) {
     /** 주유비 + 기타경비 */
     val expenseTotal: Long
         get() = fuelCost + otherCost
 
-    /** 검색어가 차량번호·구간/용도·메모 중 하나에 포함되는지 확인합니다. */
+    /** 부가세 구분 enum */
+    val vatModeKind: VatMode
+        get() = VatMode.fromCode(vatMode)
+
+    /** 청구합계 = 공급가(운임) + 부가세 */
+    val billedTotalWon: Long
+        get() = fareWon + vatWon
+
+    /** 검색어가 차량번호·거래처·구간/용도·메모 중 하나에 포함되는지 확인합니다. */
     fun matches(keyword: String): Boolean {
         val query = keyword.trim().lowercase()
         if (query.isEmpty()) return true
         return vehicleNo.lowercase().contains(query) ||
+            clientName.lowercase().contains(query) ||
             route.lowercase().contains(query) ||
             memo.lowercase().contains(query)
     }

@@ -14,6 +14,7 @@ import java.util.Locale
  * - UTF-8 BOM(\uFEFF)을 앞에 붙여 엑셀에서 한글이 깨지지 않게 합니다.
  * - 파일은 cacheDir/exports/ 에 저장하고 FileProvider로 안전하게 공유합니다.
  * - v1.1: 기존 11개 컬럼 뒤에 GPS 관련 컬럼 5개를 덧붙입니다. (기존 엑셀 서식·자동화와 호환 유지)
+ * - v1.2: 기존 16개 컬럼은 그대로 두고 뒤에 거래처·운임(공급가)·부가세구분·부가세(원)·청구합계(원) 5개를 덧붙입니다.
  */
 object CsvExporter {
 
@@ -23,6 +24,7 @@ object CsvExporter {
         "번호", "날짜", "차량번호", "구간/용도", "시작km", "종료km", "주행거리(km)",
         "주유비(원)", "기타경비(원)", "경비합계(원)", "메모",
         "GPS측정", "GPS출발", "GPS도착", "GPS거리(m)", "GPS포인트수",
+        "거래처", "운임(공급가)", "부가세구분", "부가세(원)", "청구합계(원)",
     )
 
     fun buildCsv(logs: List<VehicleLog>): String {
@@ -48,6 +50,11 @@ object CsvExporter {
                 if (gps && log.gpsEndAt > 0L) Formats.dateTimeFromMillis(log.gpsEndAt) else "",
                 if (gps) String.format(Locale.US, "%.1f", log.gpsDistanceM) else "",
                 if (gps) log.gpsPointCount.toString() else "",
+                log.clientName,
+                log.fareWon.toString(),
+                log.vatModeKind.csvLabel,
+                log.vatWon.toString(),
+                log.billedTotalWon.toString(),
             )
             builder.append(row.joinToString(separator = ",") { escape(it) }).append("\r\n")
         }

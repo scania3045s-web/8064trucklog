@@ -5,6 +5,18 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 
+/** 선택한 목록(예: 한 달)의 요약 집계. 금액 단위는 원, 거리는 km 입니다. */
+data class LogSummary(
+    val count: Int = 0,
+    val totalDistanceKm: Long = 0L,
+    val totalFareWon: Long = 0L,
+    val totalVatWon: Long = 0L,
+    val totalBilledWon: Long = 0L,
+    val totalFuelWon: Long = 0L,
+    val totalOtherWon: Long = 0L,
+    val totalExpenseWon: Long = 0L,
+)
+
 /**
  * SQLite에 저장된 차량일지를 읽고 쓰는 저장소.
  * GPS 포인트 로그(gps_points)도 같은 저장소에서 함께 저장·삭제합니다.
@@ -12,6 +24,36 @@ import android.database.sqlite.SQLiteDatabase
 class VehicleLogRepository(context: Context) {
 
     private val helper = VehicleLogDbHelper(context.applicationContext)
+
+    companion object {
+        /** 목록의 합계를 한 번에 계산합니다. (v1.2: 운임 공급가·부가세·청구합계 반영) */
+        fun summarize(logs: List<VehicleLog>): LogSummary {
+            var distance = 0L
+            var fare = 0L
+            var vat = 0L
+            var billed = 0L
+            var fuel = 0L
+            var other = 0L
+            logs.forEach { log ->
+                distance += log.distanceKm
+                fare += log.fareWon
+                vat += log.vatWon
+                billed += log.billedTotalWon
+                fuel += log.fuelCost
+                other += log.otherCost
+            }
+            return LogSummary(
+                count = logs.size,
+                totalDistanceKm = distance,
+                totalFareWon = fare,
+                totalVatWon = vat,
+                totalBilledWon = billed,
+                totalFuelWon = fuel,
+                totalOtherWon = other,
+                totalExpenseWon = fuel + other,
+            )
+        }
+    }
 
     /**
      * [startDateIso] 이상, [endDateIsoExclusive] 미만 날짜의 차량일지를 최신 날짜순으로 반환합니다.
@@ -204,6 +246,10 @@ class VehicleLogRepository(context: Context) {
             put(VehicleLogDbHelper.COL_GPS_END_AT, gpsEndAt)
             put(VehicleLogDbHelper.COL_GPS_POINT_COUNT, gpsPointCount)
             put(VehicleLogDbHelper.COL_GPS_DISTANCE_M, gpsDistanceM)
+            put(VehicleLogDbHelper.COL_FARE_WON, fareWon)
+            put(VehicleLogDbHelper.COL_VAT_MODE, vatModeKind.code)
+            put(VehicleLogDbHelper.COL_VAT_WON, vatWon)
+            put(VehicleLogDbHelper.COL_CLIENT_NAME, clientName)
             if (isNew) {
                 put(VehicleLogDbHelper.COL_CREATED_AT, now)
             }
@@ -228,10 +274,20 @@ class VehicleLogRepository(context: Context) {
             gpsEndAt = getLongOrZero(VehicleLogDbHelper.COL_GPS_END_AT),
             gpsPointCount = getIntOrZero(VehicleLogDbHelper.COL_GPS_POINT_COUNT),
             gpsDistanceM = getDoubleOrZero(VehicleLogDbHelper.COL_GPS_DISTANCE_M),
+            fareWon = getLongOrZero(VehicleLogDbHelper.COL_FARE_WON),
+            vatMode = VatMode.fromCode(getStringOrBlank(VehicleLogDbHelper.COL_VAT_MODE)).code,
+            vatWon = getLongOrZero(VehicleLogDbHelper.COL_VAT_WON),
+            clientName = getStringOrBlank(VehicleLogDbHelper.COL_CLIENT_NAME),
         )
     }
 
-    // GPS 컬럼이 없는 예외적인 DB라도 앱이 죽지 않도록 기본값을 돌려주는 보조 읽기 함수
+    // 새로 추가된 컬럼이 없는 예외적인 DB라도 앱이 죽지 않도록 기본값을 돌려주는 보조 읽기 함수
+    private fun Cursor.getStringOrBlank(column: String): String {
+        val index = getColumnIndex(column)
+        return if (index >= 0 && !isNull(index)) getString(index) ?: "" else ""
+    }
+
+    // GPS·운임 컬럼이 없는 예외적인 DB라도 앱이 죽지 않도록 기본값을 돌려주는 보조 읽기 함수
     private fun Cursor.getLongOrZero(column: String): Long {
         val index = getColumnIndex(column)
         return if (index >= 0 && !isNull(index)) getLong(index) else 0L

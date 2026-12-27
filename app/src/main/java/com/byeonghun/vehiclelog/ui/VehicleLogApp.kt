@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.byeonghun.vehiclelog.data.VatMode
 import com.byeonghun.vehiclelog.data.VehicleLog
 import com.byeonghun.vehiclelog.data.VehicleLogRepository
 import com.byeonghun.vehiclelog.gps.GpsTracker
@@ -580,7 +581,7 @@ fun VehicleLogApp(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("차량번호·구간·메모 검색") },
+                placeholder = { Text("차량번호·거래처·구간·메모 검색") },
                 leadingIcon = {
                     Icon(imageVector = Icons.Filled.Search, contentDescription = null)
                 },
@@ -712,16 +713,14 @@ private fun MonthSelector(
     }
 }
 
-/** 선택한 달의 총 건수·총 주행거리·총 주유비·총 기타경비를 보여 주는 요약 카드. */
+/** 선택한 달의 총 청구합계(운임+부가세)·공급가·부가세·총 주유비·총 기타경비·총 주행거리·건수를 보여 주는 요약 카드. */
 @Composable
 private fun SummaryCard(
     logs: List<VehicleLog>,
     month: YearMonth,
     modifier: Modifier = Modifier,
 ) {
-    val totalDistance = logs.sumOf { it.distanceKm }
-    val totalFuel = logs.sumOf { it.fuelCost }
-    val totalOther = logs.sumOf { it.otherCost }
+    val summary = remember(logs) { VehicleLogRepository.summarize(logs) }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -738,16 +737,31 @@ private fun SummaryCard(
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "총 청구합계 (운임+부가세)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f),
+                maxLines = 1,
+            )
+            Text(
+                text = Formats.won(summary.totalBilledWon),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Spacer(modifier = Modifier.height(10.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
                 SummaryMetric(
-                    label = "총 건수",
-                    value = "${logs.size}건",
+                    label = "공급가 (운임)",
+                    value = Formats.won(summary.totalFareWon),
                     modifier = Modifier.weight(1f),
                 )
                 SummaryMetric(
-                    label = "총 주행거리",
-                    value = Formats.km(totalDistance),
+                    label = "부가세 (10%)",
+                    value = Formats.won(summary.totalVatWon),
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -755,12 +769,25 @@ private fun SummaryCard(
             Row(modifier = Modifier.fillMaxWidth()) {
                 SummaryMetric(
                     label = "총 주유비",
-                    value = Formats.won(totalFuel),
+                    value = Formats.won(summary.totalFuelWon),
                     modifier = Modifier.weight(1f),
                 )
                 SummaryMetric(
                     label = "총 기타경비",
-                    value = Formats.won(totalOther),
+                    value = Formats.won(summary.totalOtherWon),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                SummaryMetric(
+                    label = "총 주행거리",
+                    value = Formats.km(summary.totalDistanceKm),
+                    modifier = Modifier.weight(1f),
+                )
+                SummaryMetric(
+                    label = "건수",
+                    value = "${summary.count}건",
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -792,7 +819,7 @@ private fun SummaryMetric(
     }
 }
 
-/** 날짜·차량번호·구간/용도·주행거리·경비 합계를 보여 주는 기록 카드. 탭하면 수정, 휴지통을 누르면 삭제 확인. */
+/** 날짜·차량번호·거래처·구간/용도·주행거리·운임(공급가+부가세)·경비 합계를 보여 주는 기록 카드. 탭하면 수정, 휴지통을 누르면 삭제 확인. */
 @Composable
 private fun LogCard(
     log: VehicleLog,
@@ -852,6 +879,24 @@ private fun LogCard(
                         }
                     }
 
+                    if (log.clientName.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = "거래처 ${log.clientName}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
                     if (log.route.isNotBlank()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -862,6 +907,46 @@ private fun LogCard(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+
+                    // v1.2: 운임 합계(공급가+부가세)와 부가세 구분·내역
+                    if (log.billedTotalWon > 0L) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 12.dp),
+                        ) {
+                            Text(
+                                text = "운임 ${Formats.won(log.billedTotalWon)}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Text(
+                                    text = vatTagText(log.vatModeKind),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        if (log.vatModeKind != VatMode.NONE) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "공급가 ${Formats.won(log.fareWon)} · 부가세 ${Formats.won(log.vatWon)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
 
                     if (log.distanceKm > 0L || log.expenseTotal > 0L) {
@@ -931,6 +1016,13 @@ private fun buildExpenseLine(log: VehicleLog): String {
     if (log.fuelCost > 0L) parts.add("주유비 ${Formats.won(log.fuelCost)}")
     if (log.otherCost > 0L) parts.add("기타경비 ${Formats.won(log.otherCost)}")
     return parts.joinToString(separator = " · ")
+}
+
+/** 기록 카드의 부가세 구분 배지 문구 */
+private fun vatTagText(mode: VatMode): String = when (mode) {
+    VatMode.EXCLUDED -> "부가세 별도 10%"
+    VatMode.INCLUDED -> "부가세 포함"
+    VatMode.NONE -> "부가세 없음"
 }
 
 @Composable

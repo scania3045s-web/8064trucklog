@@ -11,7 +11,9 @@ import android.database.sqlite.SQLiteOpenHelper
  * 버전 이력
  * - v1 (앱 1.0): vehicle_logs 테이블
  * - v2 (앱 1.1): vehicle_logs 에 GPS 컬럼 추가 + gps_points 테이블 추가
+ * - v3 (앱 1.2): vehicle_logs 에 운임·부가세·거래처 컬럼 추가 (fare_won, vat_mode, vat_won, client_name)
  *   → onUpgrade 에서는 기존 기록을 절대 지우지 않고 ALTER TABLE / CREATE TABLE IF NOT EXISTS 만 사용합니다.
+ *   → v1.0/v1.1 에서 올라온 기존 행은 fare_won=0, vat_mode='NONE', vat_won=0, client_name='' 로 채워집니다.
  */
 class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -31,6 +33,9 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 2) {
             migrateToV2(db)
         }
+        if (oldVersion < 3) {
+            migrateToV3(db)
+        }
     }
 
     /** v1.0 → v1.1: 기존 vehicle_logs 데이터는 그대로 두고 GPS 관련 컬럼·테이블만 추가합니다. */
@@ -42,6 +47,17 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
         addColumnIfMissing(db, TABLE_LOGS, COL_GPS_DISTANCE_M, "REAL NOT NULL DEFAULT 0")
         db.execSQL(CREATE_TABLE_GPS_POINTS)
         db.execSQL(CREATE_INDEX_GPS_LOG)
+    }
+
+    /**
+     * v1.1 → v1.2: 기존 vehicle_logs 데이터는 그대로 두고 운임·부가세·거래처 컬럼만 추가합니다.
+     * 부가세 구분 기본값은 'NONE'(없음)이라 기존 기록에 부가세가 임의로 붙지 않습니다.
+     */
+    private fun migrateToV3(db: SQLiteDatabase) {
+        addColumnIfMissing(db, TABLE_LOGS, COL_FARE_WON, "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, TABLE_LOGS, COL_VAT_MODE, "TEXT NOT NULL DEFAULT 'NONE'")
+        addColumnIfMissing(db, TABLE_LOGS, COL_VAT_WON, "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, TABLE_LOGS, COL_CLIENT_NAME, "TEXT NOT NULL DEFAULT ''")
     }
 
     /** 테이블에 해당 컬럼이 없을 때만 ALTER TABLE ADD COLUMN 을 실행합니다. (중복 실행 안전) */
@@ -68,7 +84,7 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DATABASE_NAME = "vehicle_log.db"
-        const val DATABASE_VERSION = 2
+        const val DATABASE_VERSION = 3
 
         const val TABLE_LOGS = "vehicle_logs"
 
@@ -84,6 +100,12 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
         const val COL_MEMO = "memo"
         const val COL_CREATED_AT = "created_at"
         const val COL_UPDATED_AT = "updated_at"
+
+        // v1.2(운임·부가세·거래처) 추가 컬럼
+        const val COL_FARE_WON = "fare_won"
+        const val COL_VAT_MODE = "vat_mode"
+        const val COL_VAT_WON = "vat_won"
+        const val COL_CLIENT_NAME = "client_name"
 
         // v1.1(GPS) 추가 컬럼
         const val COL_GPS_MEASURED = "gps_measured"
@@ -121,7 +143,11 @@ class VehicleLogDbHelper(context: Context) : SQLiteOpenHelper(
                 $COL_GPS_START_AT INTEGER NOT NULL DEFAULT 0,
                 $COL_GPS_END_AT INTEGER NOT NULL DEFAULT 0,
                 $COL_GPS_POINT_COUNT INTEGER NOT NULL DEFAULT 0,
-                $COL_GPS_DISTANCE_M REAL NOT NULL DEFAULT 0
+                $COL_GPS_DISTANCE_M REAL NOT NULL DEFAULT 0,
+                $COL_FARE_WON INTEGER NOT NULL DEFAULT 0,
+                $COL_VAT_MODE TEXT NOT NULL DEFAULT 'NONE',
+                $COL_VAT_WON INTEGER NOT NULL DEFAULT 0,
+                $COL_CLIENT_NAME TEXT NOT NULL DEFAULT ''
             )
         """
 

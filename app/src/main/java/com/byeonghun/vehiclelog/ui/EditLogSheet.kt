@@ -50,6 +50,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.byeonghun.vehiclelog.data.GpsPoint
+import com.byeonghun.vehiclelog.data.VatCalc
+import com.byeonghun.vehiclelog.data.VatMode
 import com.byeonghun.vehiclelog.data.VehicleLog
 import com.byeonghun.vehiclelog.gps.GpsState
 import com.byeonghun.vehiclelog.gps.GpsTrip
@@ -63,6 +65,10 @@ import java.time.LocalDate
  * v1.1: [gpsTrip]이 있으면 GPS 측정값(주행거리·날짜·메모)을 자동으로 채웁니다.
  * 시트 안에서도 주행 시작/종료가 가능하며, 종료된 측정값은 [onSave]의 두 번째 인자로 넘겨
  * gps_points 테이블에 함께 저장됩니다. (GPS 측정이 없으면 null → 기존 포인트 유지)
+ *
+ * v1.2: 거래처(선택)와 운임(원) + 부가세 칩(별도 10% / 포함 / 없음)을 추가합니다.
+ * 입력한 금액과 부가세 구분으로 공급가·부가세·합계를 실시간 계산해 미리 보여 주고,
+ * 저장할 때는 공급가를 fareWon에, 부가세를 vatWon에 나누어 저장합니다.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -149,6 +155,22 @@ private fun EditLogForm(
     var otherDigits by rememberSaveable(logKey) {
         mutableStateOf(initialLog?.otherCost?.takeIf { it > 0L }?.toString() ?: "")
     }
+    var clientName by rememberSaveable(logKey) {
+        mutableStateOf(initialLog?.clientName ?: "")
+    }
+    // v1.2: 부가세 구분(기본 별도 10%)과 운임 입력값.
+    // '포함'으로 저장된 기록은 입력 칸에 합계(공급가+부가세)를 복원합니다.
+    var vatModeCode by rememberSaveable(logKey) {
+        mutableStateOf(initialLog?.vatModeKind?.code ?: VatMode.EXCLUDED.code)
+    }
+    var fareDigits by rememberSaveable(logKey) {
+        mutableStateOf(
+            initialLog?.let { log ->
+                VatCalc.inputFromStored(log.vatModeKind, log.fareWon, log.vatWon)
+                    .takeIf { it > 0L }?.toString() ?: ""
+            } ?: ""
+        )
+    }
     var memo by rememberSaveable(logKey) {
         mutableStateOf(
             initialLog?.memo?.takeIf { it.isNotBlank() }
@@ -185,6 +207,11 @@ private fun EditLogForm(
     val routeMissing = route.isBlank() && distanceValue <= 0L
     val routeError = triedSave && routeMissing
 
+    // v1.2: 운임 입력값 × 부가세 구분 → 공급가·부가세·합계
+    val vatMode = VatMode.fromCode(vatModeCode)
+    val fareInput = fareDigits.toLongOrNull() ?: 0L
+    val vatSplit = VatCalc.split(vatMode, fareInput)
+
     /** 시작 km·종료 km가 둘 다 있고 종료가 더 크면 주행거리를 자동 계산합니다. */
     fun applyAutoDistance(newStart: String, newEnd: String) {
         val start = newStart.toLongOrNull()
@@ -214,6 +241,10 @@ private fun EditLogForm(
                     distanceKm = distanceValue,
                     fuelCost = fuelDigits.toLongOrNull() ?: 0L,
                     otherCost = otherDigits.toLongOrNull() ?: 0L,
+                    clientName = clientName.trim(),
+                    fareWon = vatSplit.supplyWon,
+                    vatMode = vatMode.code,
+                    vatWon = vatSplit.vatWon,
                     memo = memo.trim(),
                     gpsMeasured = gpsTrip != null || initialLog?.gpsMeasured == true,
                     gpsStartAt = gpsTrip?.startTimeMillis ?: initialLog?.gpsStartAt ?: 0L,
@@ -343,6 +374,19 @@ private fun EditLogForm(
         )
         Spacer(modifier = Modifier.height(10.dp))
 
+        // 거래처 (선택, 한 줄)
+        OutlinedTextField(
+            value = clientName,
+            onValueChange = { clientName = it.take(30) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("거래처 (선택)") },
+            placeholder = { Text("예: 한빛물류") },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
         // 구간/용도 (한 줄)
         OutlinedTextField(
             value = route,
@@ -432,6 +476,59 @@ private fun EditLogForm(
             ),
         )
         Spacer(modifier = Modifier.height(6.dp))
+
+        // v1.2: 운임 (원) + 부가세 구분 칩 + 실시간 미리보기
+        Text(
+            text = "운임",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        MoneyField(
+            label = when (vatMode) {
+                VatMode.INCLUDED -> "운임 (원) · 부가세 포함 금액"
+                else -> "운임 (원)"
+            },
+            value = fareDigits,
+            onValueChange = { fareDigits = it },
+            modifier = Modifier.fillMaxWidth(),
+            imeAction = ImeAction.Done,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "부가세",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            VatMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = vatMode == mode,
+                    onClick = { vatModeCode = mode.code },
+                    label = { Text(mode.chipLabel) },
+                )
+            }
+        }
+        if (fareDigits.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+                Text(
+                    text = "공급가 ${Formats.won(vatSplit.supplyWon)} · 부가세 ${Formats.won(vatSplit.vatWon)} · 합계 ${Formats.won(vatSplit.totalWon)}",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
 
         // 주유비 / 기타경비 (선택, 기본 0)
         Row(
@@ -658,6 +755,7 @@ private fun MoneyField(
     value: String,
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    imeAction: ImeAction = ImeAction.Next,
 ) {
     OutlinedTextField(
         value = remember(value) { Formats.formatDigitsWithCommas(value) },
@@ -670,7 +768,7 @@ private fun MoneyField(
         textStyle = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Number,
-            imeAction = ImeAction.Next,
+            imeAction = imeAction,
         ),
         shape = RoundedCornerShape(14.dp),
     )
