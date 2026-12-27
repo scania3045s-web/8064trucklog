@@ -172,11 +172,9 @@ private fun EditLogForm(
             distanceText = Math.round(trip.distanceMeters / 1000.0).toString()
             autoCalculated = false
             val gpsMemo = buildGpsMemo(trip)
-            memo = when {
-                memo.isBlank() -> gpsMemo
-                memo.contains("GPS 자동측정") -> memo
-                else -> memo + "\n" + gpsMemo
-            }
+            // 이전 GPS 자동측정 줄(재측정 시)은 새 측정값으로 바꾸고, 사용자가 적은 메모는 그대로 둡니다.
+            val otherMemoLines = memo.lines().filterNot { it.trim().startsWith("GPS 자동측정") }
+            memo = (otherMemoLines + gpsMemo).joinToString("\n").trim()
         }
     }
 
