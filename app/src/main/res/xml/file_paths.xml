@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- CsvExporter가 cacheDir/exports/ 에 CSV 파일을 저장하고 FileProvider로 공유합니다. -->
+    <cache-path
+        name="exports"
+        path="exports/" />
+</paths>
